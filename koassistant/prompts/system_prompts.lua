@@ -337,6 +337,7 @@ end
 --   components: { behavior, domain, language } for debugging,
 --   behavior_id: the name of the behavior in use ("own text" for an action's
 --     own, "none"), for the debug view,
+--   response_language: the language the instruction names (nil without one),
 -- }
 function SystemPrompts.buildUnifiedSystem(config)
     config = config or {}
@@ -353,11 +354,15 @@ function SystemPrompts.buildUnifiedSystem(config)
     -- Build language instruction (auto-detects from KOReader when no languages configured)
     -- Skip if action has opted out (e.g., translate action already specifies target language)
     local language_instruction = nil
+    -- The language that instruction names (the line at an action's end names
+    -- the same one, B891: SystemPrompts.answerLanguageLine)
+    local response_language = nil
     if not config.skip_language_instruction then
         local langs = config.interaction_languages or config.user_languages
         language_instruction = SystemPrompts.buildLanguageInstruction(
             langs, config.primary_language
         )
+        response_language = SystemPrompts.parseUserLanguages(langs, config.primary_language)
     end
 
     -- Get combined content (behavior + domain)
@@ -457,6 +462,7 @@ function SystemPrompts.buildUnifiedSystem(config)
         text = content or "",
         enable_caching = config.enable_caching ~= false,
         behavior_id = behavior_id,
+        response_language = response_language,
         components = {
             behavior = (behavior_source ~= "none") and behavior_text or nil,
             domain = config.domain_context,
@@ -658,6 +664,16 @@ function SystemPrompts.parseUserLanguages(user_languages, primary_override)
 end
 
 -- Build language instruction for system prompt
+-- Two or more languages (B893): the switch to the language the reader writes
+-- in comes first, the primary language second, for a message that holds no
+-- words of the reader's own (a tapped action). Measured on eight models with
+-- the maintainer's own requests (docs/research/2026-12-09/language_framing/):
+-- 138 of 152 answers in the right language, against 75 of 139 with the
+-- sentence one language keeps below, whose "IMPORTANT ... Always" beat its own
+-- exception (typed English on a book answered in Arabic stayed Arabic). The
+-- switch stays best effort: the app does not tell which language words are in.
+-- One language keeps that sentence: there is nothing to switch between, and
+-- it holds the language hardest against a book's text in another one.
 -- @param user_languages: Comma-separated string or array of languages
 -- @param primary_override: Optional explicit primary language override
 -- @return string: Language instruction text (uses English names in prompts)
@@ -681,6 +697,19 @@ function SystemPrompts.buildLanguageInstruction(user_languages, primary_override
     end
     local languages_list = #languages > 0 and table.concat(languages, ", ") or primary
 
+    if #languages >= 2 then
+        return string.format(
+            "Response language: when the user writes words of their own (a question, a comment, a reply) " ..
+            "in one of these languages, respond in that language: %s. " ..
+            "When the user's message holds no words of their own, respond in %s. " ..
+            "If the user asks for a language, use it. " ..
+            "The language of any quoted text, excerpts, or source material you are asked to analyze " ..
+            "never decides the response language.",
+            languages_list,
+            primary
+        )
+    end
+
     return string.format(
         "IMPORTANT - Response language: Always respond in %s. " ..
         "The language of any quoted text, excerpts, or source material you are asked to analyze does NOT affect your response language. " ..
@@ -693,6 +722,174 @@ function SystemPrompts.buildLanguageInstruction(user_languages, primary_override
         primary,
         languages_list
     )
+end
+
+-- A language the reader picked for one chat (B893: the AI response language
+-- row of the chat's gear, or of the input window it was sent from). It takes
+-- the place of the sentence above, and the line below ends the requests. The
+-- pick beats the language the reader writes in; words that ask for a language
+-- beat the pick. Measured with the maintainer's own requests: English picked
+-- on a book answered in Arabic, 23 of 24 answers in English where they had to
+-- be (51 of 56 overall; most of the rest followed the language the reader
+-- wrote in), Norwegian picked, 40 of 40.
+-- @param language string the picked language (an English name, as above)
+-- @return string
+function SystemPrompts.pickedLanguageInstruction(language)
+    return string.format(
+        "Response language: %s. If the user asks for a particular language, use it. " ..
+        "The language of any quoted text, excerpts, or source material you are asked to analyze " ..
+        "never decides the response language.",
+        language
+    )
+end
+
+-- The line at the end of a request of a chat whose language was picked (B893).
+-- The reader's own ask first: the order that kept "explain this in Norwegian"
+-- working on every model it was tried on.
+-- @param language string the picked language
+-- @return string
+function SystemPrompts.pickedLanguageLine(language)
+    return string.format(
+        "If my words ask for an answer in a particular language, respond in that language. " ..
+        "Otherwise respond in %s. Do not mention this choice.",
+        language
+    )
+end
+
+-- The language picked for a chat, as one of its requests takes it: a result
+-- the book keeps (an X-Ray, a summary, the quiz: RunOptions.isModelOnly) is
+-- written in the book's language, never in one picked for a chat. Pure.
+-- @param action table|nil the request's action (nil: a typed question)
+-- @param picked string|nil features._session_language
+-- @return string|nil
+function SystemPrompts.chatLanguage(action, picked)
+    if type(picked) ~= "string" or not picked:find("%S") then return nil end
+    if type(action) == "table" and require("koassistant.request.run_options").isModelOnly(action._action or action) then
+        return nil
+    end
+    return picked
+end
+
+-- The system text a request of such a chat goes out with: its language
+-- sentence swapped for the picked one, on a copy. The chat keeps the text it
+-- was built with (what it saves, what Follow goes back to). A text without
+-- the sentence (an action that names its own language: Translate, the
+-- dictionary) is left as it is. Pure.
+-- @param system table|nil a request's config.system (buildUnifiedSystem's return)
+-- @param language string|nil the picked language
+-- @return table|nil the copy, or `system` itself when there is nothing to swap
+function SystemPrompts.withPickedLanguage(system, language)
+    if type(system) ~= "table" or type(system.text) ~= "string" then return system end
+    if type(language) ~= "string" or not language:find("%S") then return system end
+    local components = type(system.components) == "table" and system.components or nil
+    local current = components and components.language
+    if type(current) ~= "string" or current == "" then return system end
+    local at = system.text:find(current, 1, true)
+    if not at then return system end
+    local sentence = SystemPrompts.pickedLanguageInstruction(language)
+    local copy = {}
+    for k, v in pairs(system) do copy[k] = v end
+    copy.components = {}
+    for k, v in pairs(components) do copy.components[k] = v end
+    copy.text = system.text:sub(1, at - 1) .. sentence .. system.text:sub(at + #current)
+    copy.components.language = sentence
+    copy.response_language = language
+    return copy
+end
+
+-- What in an action's prompt names the language of its answer itself: the
+-- X-Ray's JSON rules, Translate, the dictionary family, and the quiz, whose
+-- instructions (koassistant/quiz/quiz_prompt.lua) name {response_language}
+SystemPrompts.OWN_LANGUAGE_PLACEHOLDERS = {
+    "{response_language}", "{translation_language}", "{dictionary_language}", "{quiz_instructions}",
+}
+local PROMPT_TEXT_FIELDS = { "prompt", "update_prompt", "complete_prompt" }
+
+-- Whether an action's request names its answer's language itself: no
+-- instruction in its system text (Translate, the dictionary family), a prompt
+-- that says it in words (skip_language_line) or names it through a
+-- placeholder above (its prompt, update or complete prompt, or template).
+-- @param action table|nil
+-- @return boolean
+function SystemPrompts.namesOwnLanguage(action)
+    if type(action) ~= "table" then return false end
+    if action.skip_language_instruction or action.skip_language_line then return true end
+    local texts = {}
+    for _idx, field in ipairs(PROMPT_TEXT_FIELDS) do
+        if type(action[field]) == "string" then texts[#texts + 1] = action[field] end
+    end
+    if type(action.template) == "string" and Templates and Templates.get then
+        local template_text = Templates.get(action.template)
+        if type(template_text) == "string" then texts[#texts + 1] = template_text end
+    end
+    for _idx, text in ipairs(texts) do
+        for _i, placeholder in ipairs(SystemPrompts.OWN_LANGUAGE_PLACEHOLDERS) do
+            if text:find(placeholder, 1, true) then return true end
+        end
+    end
+    return false
+end
+
+-- The line that ends the request of a built-in action tapped with nothing
+-- typed (B891): the language the system text's instruction names, said once
+-- more where a small model reads it last. Anthropic's fast model took an
+-- answer's language from the request itself: Quick Explain on an Arabic book
+-- came back in English under "Always respond in Arabic" (0 of 4), a German
+-- reader of an English novel got German 1 time of 4; with this line at the end
+-- it answered in the reader's language every time it was tried (11 of 11),
+-- and four other providers' fast models were not changed by it
+-- (docs/research/2026-12-07/prs_131_136/language_test/). Nothing when:
+-- - the reader typed words (with the action, a question, a reply): the
+--   instruction's own rule decides there (the language they write in, when it
+--   is one of theirs);
+-- - the request carries no instruction (skip_language_instruction: Translate,
+--   the dictionary family);
+-- - the prompt names a language itself (a placeholder above, or
+--   skip_language_line for a prompt that says it in words: the duplicates'
+--   merge keeps the entries' own language);
+-- - the action is the reader's own (its words may ask for a language the line
+--   would contradict).
+-- A chat whose language was picked (B893, `picked`): the same line names the
+-- pick; where it would be nil, the picked language's own line
+-- (pickedLanguageLine: the reader's ask first) goes instead, except on an
+-- action that names its own language, which gets false: nothing on this
+-- request, the pick's line neither (its placeholders name the pick).
+-- BookToolRunner.queryWith puts it on the wire as the first request's last
+-- message: never into the chat, never on a reply.
+-- @param action table|nil the action as the request runs it
+-- @param language string|nil the instruction's language (buildUnifiedSystem's
+--   response_language; nil = no instruction), or the pick
+-- @param typed string|nil what the reader typed with the action
+-- @param picked string|nil the language picked for the chat, nil = none
+-- @return string|false|nil
+function SystemPrompts.answerLanguageLine(action, language, typed, picked)
+    local has_pick = type(picked) == "string" and picked:find("%S") ~= nil
+    if type(action) == "table" and SystemPrompts.namesOwnLanguage(action) then
+        if has_pick then return false end
+        return nil
+    end
+    if type(action) == "table" and action.builtin == true
+            and type(language) == "string" and language:find("%S")
+            and not (type(typed) == "string" and typed:find("%S")) then
+        return string.format("Respond in %s.", language)
+    end
+    if has_pick then return SystemPrompts.pickedLanguageLine(picked) end
+    return nil
+end
+
+-- Whether translations go into the primary language: THE rule, read by the
+-- resolver below, the Settings row that names the language and the list that
+-- picks it (they each spelled it, and the row and the list disagreed with the
+-- resolver for a stored language whose switch was never written).
+-- `translation_use_primary` is written by that list alone since its own
+-- Settings switch was removed: true or unset = follow, false = the picked one.
+-- @param config table with translation_use_primary, translation_language
+-- @return boolean
+function SystemPrompts.translationFollowsPrimary(config)
+    config = config or {}
+    local lang = config.translation_language
+    return config.translation_use_primary ~= false
+        or lang == "__PRIMARY__" or lang == nil or lang == ""
 end
 
 -- Get effective translation language
@@ -710,14 +907,11 @@ function SystemPrompts.getEffectiveTranslationLanguage(config)
     local langs = config.interaction_languages or config.user_languages
     local primary, _ = SystemPrompts.parseUserLanguages(langs, config.primary_language)
 
-    -- Use primary if: toggle is on, OR translation_language is the __PRIMARY__ sentinel
-    local lang = config.translation_language
-    if config.translation_use_primary ~= false or
-       lang == "__PRIMARY__" or lang == nil or lang == "" then
+    if SystemPrompts.translationFollowsPrimary(config) then
         return primary
     end
 
-    return lang
+    return config.translation_language
 end
 
 -- Get effective dictionary language (for Dictionary action responses)

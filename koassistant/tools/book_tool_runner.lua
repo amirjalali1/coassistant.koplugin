@@ -380,7 +380,16 @@ local function liveSpoilerLine(cfg, ui)
         features._spoiler_scope_consent = nil
         return nil
     end
-    local book_file = features.book_metadata and features.book_metadata.file
+    -- A highlight-shaped request that names its own book, or none (B829:
+    -- words selected in a window of another book than the open one, or of a
+    -- general chat): that book's protection and saved place, never the open
+    -- book's, and no line at all for a request of no book (B874: a quick
+    -- action on another book's chat told the model "the reader is at 12% of
+    -- this book" with the open book's place).
+    local named = features._xray_entry_book
+    if named == false then return nil end
+    local book_file = (type(named) == "string" and named ~= "" and named)
+        or (features.book_metadata and features.book_metadata.file)
     local book_open = ui and ui.document
         and (not book_file or ui.document.file == book_file) or false
     local ds
@@ -458,6 +467,68 @@ function BookToolRunner.decorateSpoilerMessages(messages, line, in_prompt)
     for i, m in ipairs(messages) do out[i] = m end
     table.insert(out, { role = "user", content = line, is_context = true })
     return out
+end
+
+-- The line that names the answer language (B891: SystemPrompts.answerLanguageLine,
+-- set on the request's config by handlePredefinedPrompt) as the request's LAST
+-- message, where it was measured: a small model takes an answer's language
+-- from the end of the request. The FIRST request alone: once the chat holds
+-- an answer, what the reader writes decides the language of the next one, so
+-- no reply carries it, whatever config it rides. On a COPY, as the spoiler
+-- line: the chat's own messages, its save and its exports never hold it.
+function BookToolRunner.decorateLanguageLine(messages, line)
+    if type(line) ~= "string" or line == "" or type(messages) ~= "table" then return messages end
+    local has_user = false
+    for _i, m in ipairs(messages) do
+        if m.role == "assistant" then return messages end
+        if m.role == "user" then has_user = true end
+    end
+    if not has_user then return messages end
+    local out = {}
+    for i, m in ipairs(messages) do out[i] = m end
+    out[#out + 1] = { role = "user", content = line, is_context = true }
+    return out
+end
+
+-- A chat whose language was picked (B893, features._session_language): the
+-- picked language's line (SystemPrompts.pickedLanguageLine) as the LAST
+-- message of every request, a reply's too, on a copy as the line above. The
+-- first request keeps its own decision when it made one (`first_line`: the
+-- line above went out, or false: an action that names its own language).
+function BookToolRunner.decoratePickedLanguage(messages, language, first_line)
+    if type(language) ~= "string" or not language:find("%S") or type(messages) ~= "table" then
+        return messages
+    end
+    local has_user, has_assistant = false, false
+    for _i, m in ipairs(messages) do
+        if m.role == "assistant" then has_assistant = true end
+        if m.role == "user" then has_user = true end
+    end
+    if not has_user then return messages end
+    if not has_assistant and first_line ~= nil then return messages end
+    local out = {}
+    for i, m in ipairs(messages) do out[i] = m end
+    out[#out + 1] = {
+        role = "user",
+        content = require("koassistant.prompts.system_prompts").pickedLanguageLine(language),
+        is_context = true,
+    }
+    return out
+end
+
+-- The config a request of such a chat is sent with: a copy whose system text
+-- names the pick (SystemPrompts.withPickedLanguage). The chat's own config,
+-- its save and Follow keep the text it was built with.
+function BookToolRunner.pickedLanguageConfig(cfg)
+    local f = type(cfg) == "table" and cfg.features
+    local language = type(f) == "table" and f._session_language
+    if type(language) ~= "string" or not language:find("%S") then return cfg end
+    local system = require("koassistant.prompts.system_prompts").withPickedLanguage(cfg.system, language)
+    if system == cfg.system then return cfg end
+    local copy = {}
+    for k, v in pairs(cfg) do copy[k] = v end
+    copy.system = system
+    return copy
 end
 
 local function summarizeToolCall(call, result)
@@ -964,17 +1035,25 @@ function BookToolRunner.queryWith(query_fn, messages, cfg, callback, plugin, ui)
         require("koassistant.request.message_history").wireMessages(messages),
         liveSpoilerLine(cfg, ui),
         cfg and cfg.features and cfg.features._spoiler_in_prompt)
-    if BookToolRunner.shouldUse(cfg, ui) then
+    -- the answer language last of all (B891): an action's first request alone
+    local first_line = cfg and cfg.features and cfg.features._answer_language_line
+    send_messages = BookToolRunner.decorateLanguageLine(send_messages, first_line)
+    -- a language picked for this chat (B893): its line on every other request,
+    -- its sentence in the system text of the copy that is sent
+    send_messages = BookToolRunner.decoratePickedLanguage(send_messages,
+        cfg and cfg.features and cfg.features._session_language, first_line)
+    local send_cfg = BookToolRunner.pickedLanguageConfig(cfg)
+    if BookToolRunner.shouldUse(send_cfg, ui) then
         return BookToolRunner.run({
             query_fn = query_fn,
             messages = send_messages,
-            config = cfg,
+            config = send_cfg,
             settings = plugin and plugin.settings,
             ui = ui,
             on_complete = wrapped,
         })
     end
-    return query_fn(send_messages, cfg, wrapped, plugin and plugin.settings)
+    return query_fn(send_messages, send_cfg, wrapped, plugin and plugin.settings)
 end
 
 -- Whole-text path (docs/tool_based_context_plan.md 9.6 step 0, the "if it fits, put it
