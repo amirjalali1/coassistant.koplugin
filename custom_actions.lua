@@ -31,9 +31,14 @@
 -- with a plan hint, not silently downgraded. Upstream's model list has listed
 -- gpt-6.1-terra for the direct OpenAI API since 2026-11-06 (its battery found:
 -- reasons by default, "none" accepted so it CAN be turned off, temperature 1.0
--- only, web search on). Its ChatGPT-login (openai_codex) list had no 6.1 Terra
--- entry then and was not probed, so the pin there is unverified. Remove the
--- provider and model lines to follow the global model again.
+-- only, web search on). Since 2026-12-08 its ChatGPT-login (openai_codex) list
+-- also names gpt-6.1-terra: "Plus and up; refused on free accounts" (a free
+-- account gets "not supported when using Codex with a ChatGPT account", which
+-- the plugin follows with a plan hint). Upstream's note also says OpenAI
+-- removes 5.6 Terra from Codex on 2026-12-23 and names 6.1 Terra its
+-- successor. That is upstream's record of OpenAI's statements, not something
+-- tested on this reader. Remove the provider and model lines to follow the
+-- global model again.
 --
 -- RTL/Persian rendering: two layered fixes, both required.
 -- (1) koassistant/ui/dialogs.lua's handlePredefinedPrompt now honors an
